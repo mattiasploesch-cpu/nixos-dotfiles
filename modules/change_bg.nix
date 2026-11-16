@@ -24,6 +24,7 @@ let
       gnugrep
       gnused
       imagemagick
+      nsxiv
       perl
       ueberzugpp
       xwallpaper

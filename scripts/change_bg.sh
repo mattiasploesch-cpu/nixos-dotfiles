@@ -33,6 +33,10 @@ if [ -z "$manifest" ]; then
 fi
 ueberzug_pidfile="$tmpdir/ueberzug.pid"
 ueberzug_launcher_pid=""
+CHANGE_BG_PREVIEW_LOG="${CHANGE_BG_PREVIEW_LOG:-/tmp/change_bg_preview.log}"
+export CHANGE_BG_PREVIEW_LOG
+preview_log="$CHANGE_BG_PREVIEW_LOG"
+: >"$preview_log" 2>/dev/null || true
 CHANGE_BG_UEBERZUG_SOCKET="${CHANGE_BG_UEBERZUG_SOCKET:-}"
 export CHANGE_BG_UEBERZUG_SOCKET
 
@@ -59,20 +63,23 @@ start_preview_daemon() {
     return 0
   fi
   if [ -z "${DISPLAY:-}" ] || [ ! -t 1 ]; then
+    echo "ueberzugpp: kein DISPLAY oder kein Terminal" >>"$preview_log"
     return 0
   fi
   if ! command -v ueberzugpp >/dev/null 2>&1; then
+    echo "ueberzugpp: nicht im PATH" >>"$preview_log"
     return 0
   fi
 
   ueberzugpp layer --output x11 --no-stdin --silent --pid-file "$ueberzug_pidfile" &
   ueberzug_launcher_pid=$!
 
-  for _ in $(seq 1 100); do
+  for _ in $(seq 1 60); do
     [ -s "$ueberzug_pidfile" ] && break
     sleep 0.05
   done
   if [ ! -s "$ueberzug_pidfile" ]; then
+    echo "ueberzugpp: layer beendet, keine PID-Datei" >>"$preview_log"
     return 0
   fi
 
@@ -85,9 +92,11 @@ start_preview_daemon() {
     if [ -S "$sock" ]; then
       CHANGE_BG_UEBERZUG_SOCKET="$sock"
       export CHANGE_BG_UEBERZUG_SOCKET
+      echo "ueberzugpp: socket $sock" >>"$preview_log"
       return 0
     fi
   done
+  echo "ueberzugpp: keine Socket-Datei zu pid $pid" >>"$preview_log"
 }
 
 pick_package() {
@@ -149,8 +158,10 @@ pick_file_from_dir() {
   if ! fzf --read0 --print0 --delimiter=$'\t' --with-nth=1 \
       --height=80% --reverse --border \
       --prompt='Bild > ' \
+      --header='Enter: wählen · ctrl-o: in voller Auflösung öffnen' \
       --preview="$preview_cmd {2}" \
-      --preview-window='right,60%,border-left' \
+      --preview-window='right,65%,border-left' \
+      --bind 'ctrl-o:execute-silent(nohup nsxiv {2} >/dev/null 2>&1 &)' \
       < "$list" > "$tmpdir/custom-sel"; then
     return 1
   fi
@@ -258,7 +269,8 @@ pick_image() {
         --prompt='Wallpaper > ' \
         --header="$header" \
         --preview="$preview_cmd {3}" \
-        --preview-window='right,60%,border-left' \
+        --preview-window='right,65%,border-left' \
+        --bind 'ctrl-o:execute-silent(nohup nsxiv {3} >/dev/null 2>&1 &)' \
         < "$entries" > "$tmpdir/selection"; then
       PICK_KIND="cancel"
       return 1

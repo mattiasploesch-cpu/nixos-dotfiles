@@ -92,7 +92,7 @@ start_preview_daemon() {
 
 pick_package() {
   local entries="$tmpdir/packages"
-  local name path expr line kind label rest
+  local name path line kind label rest
 
   : > "$entries"
   printf 'CUSTOM\t＋ Eigenes Bild (URL/Pfad)\0' >> "$entries"
@@ -317,7 +317,6 @@ apply_live() {
 # Ersetzt den change_bg-Markerblock in $config_file durch $block.
 apply_block() {
   local block="$1"
-  local tmp_cfg="$tmpdir/config"
   local tmp_final="$tmpdir/config.new"
 
   if ! grep -q '# >>> change_bg >>>' "$config_file" \

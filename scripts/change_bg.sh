@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-manifest="${CHANGE_BG_MANIFEST:?CHANGE_BG_MANIFEST ist nicht gesetzt}"
+manifest="${CHANGE_BG_MANIFEST:-}"
 config_file="${CHANGE_BG_CONFIG:-${CHANGE_BG_DEFAULT_CONFIG:-/etc/nixos/configuration.nix}}"
 preview_cmd="${CHANGE_BG_PREVIEW:?CHANGE_BG_PREVIEW ist nicht gesetzt}"
 custom_dir="${XDG_DATA_HOME:-$HOME/.local/share}/change_bg/custom"
@@ -12,6 +12,25 @@ if ! command -v fzf >/dev/null 2>&1; then
 fi
 
 tmpdir=$(mktemp -d)
+
+# Ohne vorgegebenes Manifest werden die Sammlungen aus
+# $CHANGE_BG_WALLPAPER_DIR gelesen (ein Ordner pro Sammlung, z. B.
+# /mnt/niklas/wallpapers/rosepine-walls).
+if [ -z "$manifest" ]; then
+  manifest="$tmpdir/sources.tsv"
+  wallpaper_dir="${CHANGE_BG_WALLPAPER_DIR:-/mnt/niklas/wallpapers}"
+  : > "$manifest"
+  if [ -d "$wallpaper_dir" ]; then
+    while IFS= read -r d; do
+      [ -d "$d" ] || continue
+      printf '%s\t%s\n' "$(basename "$d")" "$d" >> "$manifest"
+    done < <(find "$wallpaper_dir" -mindepth 1 -maxdepth 1 -type d ! -name '.*' | sort)
+  fi
+  if [ ! -s "$manifest" ]; then
+    echo "Keine Wallpaper-Sammlungen in $wallpaper_dir gefunden." >&2
+    exit 1
+  fi
+fi
 ueberzug_pidfile="$tmpdir/ueberzug.pid"
 ueberzug_launcher_pid=""
 CHANGE_BG_UEBERZUG_SOCKET="${CHANGE_BG_UEBERZUG_SOCKET:-}"
@@ -20,7 +39,6 @@ export CHANGE_BG_UEBERZUG_SOCKET
 PICK_KIND=""
 PICK_NAME=""
 PICK_PATH=""
-PICK_EXPR=""
 PICK_FILE=""
 PICK_REL=""
 
@@ -78,9 +96,9 @@ pick_package() {
 
   : > "$entries"
   printf 'CUSTOM\t＋ Eigenes Bild (URL/Pfad)\0' >> "$entries"
-  while IFS=$'\t' read -r name path expr; do
+  while IFS=$'\t' read -r name path; do
     [ -n "$name" ] || continue
-    printf 'PKG\t%s\t%s\t%s\0' "$name" "$path" "$expr" >> "$entries"
+    printf 'PKG\t%s\t%s\0' "$name" "$path" >> "$entries"
   done < "$manifest"
 
   if ! fzf --read0 --print0 --delimiter=$'\t' --with-nth=2 \
@@ -102,7 +120,7 @@ pick_package() {
     PKG)
       PICK_KIND="pkg"
       PICK_NAME="$label"
-      IFS=$'\t' read -r PICK_PATH PICK_EXPR <<< "$rest"
+      PICK_PATH="$rest"
       return 0
       ;;
     *)
@@ -282,72 +300,33 @@ pick_image() {
   done
 }
 
-nix_escape() {
-  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\${/\\${/g'
+# Setzt das Wallpaper sofort in der laufenden Sitzung (ohne Rebuild/Login).
+apply_live() {
+  local file="$1"
+  [ -n "$file" ] || return 0
+  if [ -z "${DISPLAY:-}" ]; then
+    echo "Hinweis: DISPLAY ist nicht gesetzt, Wallpaper wird nur gespeichert." >&2
+    return 0
+  fi
+  if ! xwallpaper --zoom "$file"; then
+    echo "Hinweis: Wallpaper konnte nicht sofort gesetzt werden: $file" >&2
+  fi
+  return 0
 }
 
-apply_blocks() {
-  local session_block="$1"
-  local activation_block="$2"
+# Ersetzt den change_bg-Markerblock in $config_file durch $block.
+apply_block() {
+  local block="$1"
   local tmp_cfg="$tmpdir/config"
-  local tmp_inserted="$tmpdir/config.inserted"
   local tmp_final="$tmpdir/config.new"
 
-  cp "$config_file" "$tmp_cfg"
-
-  # inputs in die Modul-Argumente aufnehmen, falls noch nicht vorhanden.
-  perl -0pi -e 's/^(\{\s*config\s*,\s*lib\s*,\s*pkgs\s*,)(?!\s*inputs)/$1 inputs,/ms;' "$tmp_cfg"
-
-  # Einmalig die bestehende xwallpaper-Zeile markieren.
-  if ! grep -q '# >>> change_bg >>>' "$tmp_cfg"; then
-    perl -0pi -e 's/^([ \t]*)(.*xwallpaper.*--zoom.*)$/$1# >>> change_bg >>>\n$1$2\n$1# <<< change_bg <<</m;' "$tmp_cfg"
-    if ! grep -q '# >>> change_bg >>>' "$tmp_cfg"; then
-      echo "Fehler: Konnte die change_bg-Marker in $config_file nicht setzen." >&2
-      echo "Bitte die xwallpaper-Zeile in configuration.nix prüfen." >&2
-      return 1
-    fi
-  fi
-
-  if ! grep -q '# <<< change_bg <<<' "$tmp_cfg"; then
-    echo "Fehler: change_bg-Marker in $config_file sind unvollständig." >&2
+  if ! grep -q '# >>> change_bg >>>' "$config_file" \
+     || ! grep -q '# <<< change_bg <<<' "$config_file"; then
+    echo "Fehler: change_bg-Marker in $config_file fehlen." >&2
     return 1
   fi
 
-  # Einmalig den Activation-Block vor der letzten schließenden Klammer einfügen.
-  if ! grep -q '# >>> change_bg_activation >>>' "$tmp_cfg"; then
-    awk -v blockfile="$activation_block" '
-      { lines[NR] = $0 }
-      END {
-        last = 0
-        for (i = 1; i <= NR; i++)
-          if (lines[i] ~ /^[[:space:]]*}[[:space:]]*$/) last = i
-        if (last == 0) {
-          print "change_bg: Konnte das Ende des Moduls in configuration.nix nicht finden." > "/dev/stderr"
-          exit 1
-        }
-        for (i = 1; i < last; i++) print lines[i]
-        while ((getline line < blockfile) > 0) print line
-        close(blockfile)
-        for (i = last; i <= NR; i++) print lines[i]
-      }
-    ' "$tmp_cfg" > "$tmp_inserted" || return 1
-    mv "$tmp_inserted" "$tmp_cfg"
-  fi
-
-  if ! grep -q '# <<< change_bg_activation <<<' "$tmp_cfg"; then
-    echo "Fehler: change_bg-Activation-Marker in $config_file sind unvollständig." >&2
-    return 1
-  fi
-
-  # Beide Marker-Blöcke durch die neue Auswahl ersetzen.
-  awk -v sblock="$session_block" -v ablock="$activation_block" '
-    /# >>> change_bg_activation >>>/ {
-      while ((getline line < ablock) > 0) print line
-      close(ablock)
-      skip = 1
-      next
-    }
-    /# <<< change_bg_activation <<</ { skip = 0; next }
+  awk -v sblock="$block" '
     /# >>> change_bg >>>/ {
       while ((getline line < sblock) > 0) print line
       close(sblock)
@@ -356,42 +335,23 @@ apply_blocks() {
     }
     /# <<< change_bg <<</ { skip = 0; next }
     !skip { print }
-  ' "$tmp_cfg" > "$tmp_final"
+  ' "$config_file" > "$tmp_final" || return 1
 
   if [ -w "$config_file" ]; then
     cat "$tmp_final" > "$config_file"
   else
+    echo "Schreibe $config_file (sudo)..." >&2
     sudo cp "$tmp_final" "$config_file"
   fi
-}
-
-write_config_input() {
-  local pkg_name="$1"
-  local pkg_expr="$2"
-  local rel="$3"
-  local rel_escaped block="$tmpdir/block"
-
-  rel_escaped=$(printf '%s' "$rel" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\${/\\${/g')
-
-  cat > "$block" <<EOF
-      # >>> change_bg >>>
-      # change_bg: $pkg_name/$rel
-      (sleep 2; \${pkgs.xwallpaper}/bin/xwallpaper --zoom "\${
-        pkgs.runCommand "change-bg-wallpaper.jpg"
-          { nativeBuildInputs = [ pkgs.imagemagick ]; }
-          ''magick "\${$pkg_expr + "/$rel_escaped"}[0]" -auto-orient -background black -alpha remove -alpha off -quality 95 "jpeg:\$out"''
-      }") &
-      # <<< change_bg <<<
-EOF
-
-  apply_block "$block"
 }
 
 write_config_custom() {
   local file="$1"
   local file_escaped block="$tmpdir/block"
 
-  file_escaped=$(printf '%s' "$file" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\${/\\${/g')
+  # ${pkgs.…} im Block MUSS unescaped bleiben, damit Nix es beim Einlesen
+  # von proconf.nix interpoliert; nur Backslash und Anfuehrungszeichen maskieren.
+  file_escaped=$(printf '%s' "$file" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
 
   cat > "$block" <<EOF
       # >>> change_bg >>>
@@ -406,12 +366,16 @@ EOF
 print_summary() {
   local label="$1"
   local detail="$2"
+  local saved="$3"
 
   printf '\nAuswahl:   %s\n' "$label"
   printf 'Wallpaper: %s\n' "$detail"
-  printf 'Config:    %s\n' "$config_file"
-  printf '\nDie Config ist geschrieben. Führe jetzt nrs aus, um sie zu übernehmen.\n'
-  printf 'Das Wallpaper selbst wird beim nächsten Login/Session-Start gesetzt.\n'
+  if [ "$saved" = "yes" ]; then
+    printf 'Gespeichert: %s (gilt beim naechsten Session-Start)\n' "$config_file"
+  else
+    printf 'Nicht gespeichert: %s konnte nicht geschrieben werden.\n' "$config_file"
+  fi
+  printf 'Das Wallpaper ist sofort aktiv.\n'
 }
 
 start_preview_daemon
@@ -424,15 +388,18 @@ while true; do
   case "$PICK_KIND" in
     custom)
       if add_custom; then
-        write_config_custom "$PICK_FILE" || exit 1
-        print_summary "Eigenes Bild" "$PICK_FILE"
+        apply_live "$PICK_FILE"
+        if write_config_custom "$PICK_FILE"; then
+          print_summary "Eigenes Bild" "$PICK_FILE" "yes"
+        else
+          print_summary "Eigenes Bild" "$PICK_FILE" "no"
+        fi
         exit 0
       fi
       ;;
     pkg)
       pkg_name="$PICK_NAME"
       pkg_path="$PICK_PATH"
-      pkg_expr="$PICK_EXPR"
 
       while true; do
         if ! pick_image "$pkg_path" "$pkg_name"; then
@@ -444,8 +411,12 @@ while true; do
             break
             ;;
           custom)
-            write_config_custom "$PICK_FILE" || exit 1
-            print_summary "Eigenes Bild" "$PICK_FILE"
+            apply_live "$PICK_FILE"
+            if write_config_custom "$PICK_FILE"; then
+              print_summary "Eigenes Bild" "$PICK_FILE" "yes"
+            else
+              print_summary "Eigenes Bild" "$PICK_FILE" "no"
+            fi
             exit 0
             ;;
           file)
@@ -453,8 +424,12 @@ while true; do
               echo "Bild kann nicht gelesen werden: $PICK_FILE" >&2
               continue
             fi
-            write_config_input "$pkg_name" "$pkg_expr" "$PICK_REL" || exit 1
-            print_summary "$pkg_name" "$PICK_REL"
+            apply_live "$pkg_path/$PICK_REL"
+            if write_config_custom "$pkg_path/$PICK_REL"; then
+              print_summary "$pkg_name" "$PICK_REL" "yes"
+            else
+              print_summary "$pkg_name" "$PICK_REL" "no"
+            fi
             exit 0
             ;;
         esac

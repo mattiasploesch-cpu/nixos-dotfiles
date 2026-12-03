@@ -1,4 +1,12 @@
 #!/usr/bin/env bash
+# change_bg - Wallpaper-Picker (fzf) fuer X11 und Wayland
+#
+#   X11      : xwallpaper (Block in der Nix-Config, Markersektion)
+#   Wayland  : DMS/Dux Shell per `dms ipc call wallpaper set <datei>`,
+#              sonst awww, sonst swww
+#
+# Die Auswahl liegt immer in ${XDG_STATE_HOME:-~/.local/share}/change_bg/current
+# und wird beim Login von change_bg-restore gesetzt.
 set -euo pipefail
 
 manifest="${CHANGE_BG_MANIFEST:-}"
@@ -60,6 +68,12 @@ trap cleanup EXIT
 
 start_preview_daemon() {
   if [ -n "${CHANGE_BG_UEBERZUG_SOCKET:-}" ]; then
+    return 0
+  fi
+  # ueberzugpp layer gibt es nur fuer X11. Unter Wayland uebernimmt
+  # change_bg_preview (chafa) die Vorschau im fzf-Pane.
+  if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    echo "ueberzugpp: Wayland, Vorschau via change_bg_preview" >>"$preview_log"
     return 0
   fi
   if [ -z "${DISPLAY:-}" ] || [ ! -t 1 ]; then
@@ -312,6 +326,34 @@ pick_image() {
   done
 }
 
+# Wayland-Wallpaper setzen. Reihenfolge:
+#   1. DMS (Dux Shell) - rendert selbst, Lock-Screen/Blur passen dazu
+#   2. awww (Nachfolger von swww)
+#   3. swww (aeltere Systeme)
+# Rueckgabe 0 = gesetzt, 1 = nichts erreichbar.
+set_wallpaper_wayland() {
+  local file="$1"
+
+  # 1) Dux Shell: Shell zeichnet das Hintergrundbild, Auswahl bleibt dort
+  #    gespeichert (wird auch fuer den Sperrbildschirm genutzt).
+  if command -v dms >/dev/null 2>&1 \
+     && dms ipc call wallpaper set "$file" >/dev/null 2>&1; then
+    return 0
+  fi
+
+  # 2/3) Klassischer Layer-Daemon.
+  local daemon
+  for daemon in awww swww; do
+    if command -v "$daemon" >/dev/null 2>&1 \
+       && "$daemon" query >/dev/null 2>&1; then
+      "$daemon" img --transition-type any --transition-duration 1 "$file" >/dev/null 2>&1 \
+        && return 0
+    fi
+  done
+
+  return 1
+}
+
 # Setzt das Wallpaper sofort in der laufenden Sitzung (ohne Rebuild/Login).
 apply_live() {
   local file="$1"
@@ -322,12 +364,10 @@ apply_live() {
   mkdir -p "$state_dir" 2>/dev/null || true
   printf '%s\n' "$file" > "$state_dir/current" 2>/dev/null || true
 
-  # Wayland (Hyprland): swww. X11 (qtile): xwallpaper.
   if [ -n "${WAYLAND_DISPLAY:-}" ]; then
-    if swww query >/dev/null 2>&1; then
-      swww img --transition-type any --transition-duration 1 "$file" && return 0
+    if ! set_wallpaper_wayland "$file"; then
+      echo "Hinweis: DMS/awww nicht erreichbar, Wallpaper nur gespeichert." >&2
     fi
-    echo "Hinweis: swww nicht erreichbar, Wallpaper nur gespeichert." >&2
     return 0
   fi
   if [ -z "${DISPLAY:-}" ]; then
@@ -373,6 +413,13 @@ apply_block() {
 write_config_custom() {
   local file="$1"
   local file_escaped block="$tmpdir/block"
+
+  # Wayland: keine Nix-Config mehr anfassen. Die Auswahl steht im State-File
+  # (~/.local/share/change_bg/current) und wird beim Login von
+  # change_bg-restore gesetzt - das gilt fuer alle drei Wege (DMS/awww/X11).
+  if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    return 0
+  fi
 
   # ${pkgs.…} im Block MUSS unescaped bleiben, damit Nix es beim Einlesen
   # von proconf.nix interpoliert; nur Backslash und Anfuehrungszeichen maskieren.

@@ -26,7 +26,7 @@ let
       imagemagick
       nsxiv
       perl
-      swww
+      awww
       ueberzugpp
       xwallpaper
     ];

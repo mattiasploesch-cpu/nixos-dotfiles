@@ -316,6 +316,20 @@ pick_image() {
 apply_live() {
   local file="$1"
   [ -n "$file" ] || return 0
+
+  # Auswahl merken: Hyprland setzt sie beim Login per change_bg-restore.
+  local state_dir="${XDG_STATE_HOME:-$HOME/.local/share}/change_bg"
+  mkdir -p "$state_dir" 2>/dev/null || true
+  printf '%s\n' "$file" > "$state_dir/current" 2>/dev/null || true
+
+  # Wayland (Hyprland): swww. X11 (qtile): xwallpaper.
+  if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    if swww query >/dev/null 2>&1; then
+      swww img --transition-type any --transition-duration 1 "$file" && return 0
+    fi
+    echo "Hinweis: swww nicht erreichbar, Wallpaper nur gespeichert." >&2
+    return 0
+  fi
   if [ -z "${DISPLAY:-}" ]; then
     echo "Hinweis: DISPLAY ist nicht gesetzt, Wallpaper wird nur gespeichert." >&2
     return 0
